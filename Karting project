@@ -1,0 +1,477 @@
+import React, { useEffect, useMemo, useState } from "react";
+
+// KARTOPS: Lightweight fleet manager for 4 go-karts
+// Features
+// - Track engine hours, service intervals, costs & notes per kart
+// - Color-coded service countdown (hours to next service)
+// - Year calendar with DRMC + JFM race dates (2025)
+// - Simple Speedhive integration stub (enter event ID or driver/chip to fetch results)
+// - LocalStorage persistence; CSV export
+//
+// ⚠️ Speedhive integration: Live/official APIs are limited.
+//   This UI includes a minimal client with endpoints many timers expose (Practice/Event results)
+//   and a proxy pattern to avoid CORS. See the fetchSpeedhive* functions and the
+//   Node proxy snippet at the bottom of this file.
+
+// ------------------------------
+// Types
+// ------------------------------
+
+type CostItem = {
+  id: string;
+  date: string; // ISO date
+  amount: number;
+  category: "Service" | "Parts" | "Tyres" | "Fuel" | "Entry Fee" | "Travel" | "Other";
+  note?: string;
+};
+
+type Kart = {
+  id: string;
+  name: string;
+  number?: string;
+  engine: string;
+  serviceIntervalHours: number; // e.g., service every 10h
+  totalHours: number;
+  hoursSinceService: number;
+  lastServiceAt: number; // hours total when last serviced
+  costs: CostItem[];
+  notes?: string;
+};
+
+// ------------------------------
+// Seed data (edit freely)
+// ------------------------------
+
+const seedKarts: Kart[] = [
+  { id: "K1", name: "Kart #51", number: "51", engine: "Rotax Senior", serviceIntervalHours: 10, totalHours: 0, hoursSinceService: 0, lastServiceAt: 0, costs: [] },
+  { id: "K2", name: "Kart #31", number: "31", engine: "Rotax Mini/Junior", serviceIntervalHours: 10, totalHours: 0, hoursSinceService: 0, lastServiceAt: 0, costs: [] },
+  { id: "K3", name: "Kart #71", number: "71", engine: "Rotax DD2", serviceIntervalHours: 10, totalHours: 0, hoursSinceService: 0, lastServiceAt: 0, costs: [] },
+  { id: "K4", name: "Spare Chassis", number: "", engine: "Rotax (spare)", serviceIntervalHours: 10, totalHours: 0, hoursSinceService: 0, lastServiceAt: 0, costs: [] },
+];
+
+// ------------------------------
+// DRMC + JFM Calendar 2025 (DK)
+// ------------------------------
+// Source links are in chat. This is a static seed you can edit/extend.
+
+type RaceEvent = {
+  series: "DRMC" | "JFM" | "Other";
+  round?: string;
+  title: string;
+  track: string;
+  location: string;
+  start: string; // ISO
+  end: string;   // ISO (inclusive end of day)
+  url?: string;
+};
+
+const drmc2025: RaceEvent[] = [
+  { series: "DRMC", round: "1", title: "DRMC 1 – Rødby", track: "Rødby Karting Ring", location: "Rødby", start: "2025-04-04", end: "2025-04-06", url: "https://www.rotaxmaxchallenge.dk/loebskalender/drmc-1-roedby-2025/" },
+  { series: "DRMC", round: "2", title: "DRMC 2 – Als", track: "Sønderborg Racing Center", location: "Augustenborg", start: "2025-05-24", end: "2025-05-25", url: "https://www.rotaxmaxchallenge.dk/loebskalender/drmc-2-als-2025/" },
+  { series: "DRMC", round: "3", title: "DRMC 3 – Barmosen", track: "Barmosen Gokartbane", location: "Vordingborg", start: "2025-05-30", end: "2025-06-01", url: "https://www.rotaxmaxchallenge.dk/loebskalender/drmc-3-barmosen-2025/" },
+  { series: "DRMC", round: "4", title: "DRMC 4 – Grindsted", track: "Grindsted Motor Ring", location: "Grindsted", start: "2025-08-15", end: "2025-08-17", url: "https://www.rotaxmaxchallenge.dk/loebskalender/drmc-4-grindsted-2025/" },
+  { series: "DRMC", round: "5", title: "DRMC 5 – Ikast", track: "Midtjysk Karting Bane", location: "Ikast", start: "2025-09-12", end: "2025-09-14", url: "https://www.rotaxmaxchallenge.dk/loebskalender/drmc-5-ikast-2025/" },
+  { series: "DRMC", round: "6", title: "DRMC 6 – Vojens (Finale)", track: "Vojens Motorsport Arena", location: "Vojens", start: "2025-09-26", end: "2025-09-28", url: "https://www.rotaxmaxchallenge.dk/loebskalender/drmc-6-vojens-2025/" },
+];
+
+const jfm2025: RaceEvent[] = [
+  { series: "JFM", round: "1", title: "JFM 1 – Søndersø", track: "Fyens Karting Center", location: "Søndersø", start: "2025-05-09", end: "2025-05-11", url: "https://kartingdanmark.dk/kalender/jfm-jysk-fynsk-mesterskab-1-soendersoe-2025/" },
+  { series: "JFM", round: "2", title: "JFM 2 – Ikast", track: "Midtjysk Karting Bane", location: "Ikast", start: "2025-06-20", end: "2025-06-22", url: "https://kartingdanmark.dk/kalender/jfm-jysk-fynsk-mesterskab-2-ikast-midtjysk-2025/" },
+  { series: "JFM", round: "3", title: "JFM 3 – Thy", track: "Thy Karting Center", location: "Hanstholm", start: "2025-07-25", end: "2025-07-27", url: "https://kartingdanmark.dk/kalender/jfm-jysk-fynsk-mesterskab-3-thy-2025/" },
+  { series: "JFM", round: "4", title: "JFM 4 – Als/Sønderborg", track: "Sønderborg Racing Center", location: "Augustenborg", start: "2025-08-29", end: "2025-08-31", url: "https://kartingdanmark.dk/kalender/jfm-jysk-fynsk-mesterskab-4-als-soenderborg-2025/" },
+];
+
+// ------------------------------
+// Helpers
+// ------------------------------
+
+const STORAGE_KEY = "kartops.v1";
+
+function loadState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return { karts: seedKarts } as { karts: Kart[] };
+    return JSON.parse(raw);
+  } catch (e) {
+    console.warn("Failed to load state", e);
+    return { karts: seedKarts } as { karts: Kart[] };
+  }
+}
+
+function saveState(state: any) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch (e) {
+    console.warn("Failed to save state", e);
+  }
+}
+
+function classNames(...v: (string | false | null | undefined)[]) {
+  return v.filter(Boolean).join(" ");
+}
+
+function daysTo(dateIso: string) {
+  const now = new Date();
+  const start = new Date(dateIso);
+  const ms = start.getTime() - now.getTime();
+  return Math.ceil(ms / (1000 * 60 * 60 * 24));
+}
+
+// ------------------------------
+// Main App
+// ------------------------------
+
+export default function App() {
+  const [karts, setKarts] = useState<Kart[]>(loadState().karts);
+  const [activeTab, setActiveTab] = useState<"karts" | "calendar" | "speedhive" | "export">("karts");
+
+  useEffect(() => saveState({ karts }), [karts]);
+
+  const allEvents = useMemo(() => [...drmc2025, ...jfm2025].sort((a, b) => a.start.localeCompare(b.start)), []);
+
+  function updateKart(id: string, patch: Partial<Kart>) {
+    setKarts(prev => prev.map(k => (k.id === id ? { ...k, ...patch } : k)));
+  }
+
+  function addCost(id: string, item: Omit<CostItem, "id">) {
+    const cost: CostItem = { id: crypto.randomUUID(), ...item };
+    setKarts(prev => prev.map(k => (k.id === id ? { ...k, costs: [cost, ...k.costs] } : k)));
+  }
+
+  function addEngineHours(id: string, delta: number) {
+    setKarts(prev => prev.map(k => (k.id === id ? { ...k, totalHours: Math.max(0, k.totalHours + delta), hoursSinceService: Math.max(0, k.totalHours + delta - k.lastServiceAt) } : k)));
+  }
+
+  function markServiced(id: string) {
+    setKarts(prev => prev.map(k => (k.id === id ? { ...k, lastServiceAt: k.totalHours, hoursSinceService: 0 } : k)));
+  }
+
+  function exportCSV() {
+    const rows = [
+      ["Kart","Number","Engine","TotalHours","HoursSinceService","ServiceInterval","Cost (DKK)","Notes"],
+      ...karts.map(k => [
+        k.name,
+        k.number || "",
+        k.engine,
+        k.totalHours,
+        k.hoursSinceService,
+        k.serviceIntervalHours,
+        k.costs.reduce((s,c)=>s + (c.amount||0), 0),
+        (k.notes || "").replaceAll("\n"," ")
+      ])
+    ];
+    const csv = rows.map(r => r.join(",")).join("\n");
+    const blob = new Blob([csv], { type: "text/csv" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `kartops_export_${new Date().toISOString().slice(0,10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  return (
+    <div className="min-h-screen bg-gray-50 text-gray-900 p-6">
+      <div className="max-w-6xl mx-auto">
+        <header className="flex items-center justify-between mb-6">
+          <h1 className="text-2xl md:text-3xl font-bold tracking-tight">KartOps – Fleet Manager</h1>
+          <nav className="flex gap-2">
+            {(["karts","calendar","speedhive","export"] as const).map(tab => (
+              <button key={tab} onClick={()=>setActiveTab(tab)} className={classNames("px-3 py-2 rounded-xl text-sm font-medium", activeTab===tab?"bg-blue-600 text-white":"bg-white hover:bg-gray-100 border")}>{tab.toUpperCase()}</button>
+            ))}
+          </nav>
+        </header>
+
+        {activeTab === "karts" && (
+          <section className="grid md:grid-cols-2 gap-4">
+            {karts.map(k => {
+              const hoursLeft = k.serviceIntervalHours - k.hoursSinceService;
+              const pct = Math.min(100, Math.max(0, (k.hoursSinceService / k.serviceIntervalHours) * 100));
+              const bar = pct;
+              const barColor = hoursLeft <= 0 ? "bg-red-600" : hoursLeft <= 2 ? "bg-amber-500" : "bg-emerald-500";
+              const totalCost = k.costs.reduce((s,c)=>s + (c.amount||0), 0);
+              return (
+                <div key={k.id} className="bg-white rounded-2xl shadow p-4">
+                  <div className="flex items-start justify-between">
+                    <div>
+                      <h2 className="text-lg font-semibold">{k.name} {k.number? <span className="text-gray-400">#{k.number}</span>: null}</h2>
+                      <p className="text-sm text-gray-500">{k.engine}</p>
+                    </div>
+                    <div className="text-right">
+                      <button onClick={()=>markServiced(k.id)} className="text-xs px-2 py-1 rounded-lg border hover:bg-gray-50">Markér service udført</button>
+                    </div>
+                  </div>
+
+                  <div className="mt-3">
+                    <div className="flex items-center justify-between text-sm">
+                      <span>Motor timer siden service: <b>{k.hoursSinceService.toFixed(1)} h</b></span>
+                      <span>Næste service om: <b className={classNames(hoursLeft<=0 && "text-red-600")}>{Math.max(0, hoursLeft).toFixed(1)} h</b></span>
+                    </div>
+                    <div className="h-2 bg-gray-200 rounded-full mt-2">
+                      <div className={`h-2 rounded-full ${barColor}`} style={{ width: `${bar}%` }} />
+                    </div>
+                  </div>
+
+                  <div className="mt-4 grid grid-cols-2 gap-3">
+                    <div className="bg-gray-50 rounded-xl p-3">
+                      <label className="block text-xs text-gray-500 mb-1">Service interval (timer)</label>
+                      <input type="number" min={1} className="w-full border rounded-lg p-2" value={k.serviceIntervalHours} onChange={e=>updateKart(k.id,{serviceIntervalHours: Number(e.target.value)})}/>
+                    </div>
+                    <div className="bg-gray-50 rounded-xl p-3">
+                      <label className="block text-xs text-gray-500 mb-1">Total motor timer</label>
+                      <div className="flex gap-2">
+                        <input type="number" className="w-full border rounded-lg p-2" value={k.totalHours} onChange={e=>updateKart(k.id,{ totalHours: Number(e.target.value), hoursSinceService: Math.max(0, Number(e.target.value) - k.lastServiceAt) })}/>
+                        <button onClick={()=>addEngineHours(k.id, 0.5)} className="px-2 rounded-lg border">+0.5</button>
+                        <button onClick={()=>addEngineHours(k.id, 1)} className="px-2 rounded-lg border">+1</button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="mt-4">
+                    <label className="block text-xs text-gray-500 mb-1">Noter</label>
+                    <textarea className="w-full border rounded-lg p-2" rows={2} value={k.notes || ""} onChange={e=>updateKart(k.id,{notes: e.target.value})} />
+                  </div>
+
+                  <div className="mt-4 border-t pt-3">
+                    <p className="text-sm font-medium">Omkostninger <span className="text-gray-500">(i alt: DKK {totalCost.toFixed(0)})</span></p>
+                    <AddCostForm onAdd={(ci)=>addCost(k.id, ci)} />
+                    <div className="mt-2 max-h-40 overflow-y-auto divide-y">
+                      {k.costs.length === 0 && <p className="text-sm text-gray-500">Ingen omkostninger endnu.</p>}
+                      {k.costs.map(c => (
+                        <div key={c.id} className="py-2 text-sm flex items-center justify-between">
+                          <div>
+                            <div className="font-medium">{c.category} — DKK {c.amount.toFixed(0)}</div>
+                            <div className="text-gray-500 text-xs">{new Date(c.date).toLocaleDateString()} {c.note? `· ${c.note}`: ""}</div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </section>
+        )}
+
+        {activeTab === "calendar" && (
+          <section className="space-y-5">
+            <ServiceReminders karts={karts} />
+            <RaceCalendar events={allEvents} />
+          </section>
+        )}
+
+        {activeTab === "speedhive" && (
+          <SpeedhivePane />
+        )}
+
+        {activeTab === "export" && (
+          <section className="bg-white rounded-2xl shadow p-6">
+            <h2 className="text-xl font-semibold mb-2">Eksport & backup</h2>
+            <p className="text-sm text-gray-600 mb-4">Eksportér dine data til CSV for deling eller backup. Import kommer i næste version.</p>
+            <button onClick={exportCSV} className="px-4 py-2 rounded-xl bg-blue-600 text-white">Download CSV</button>
+          </section>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ------------------------------
+// Subcomponents
+// ------------------------------
+
+function AddCostForm({ onAdd }: { onAdd: (ci: Omit<CostItem, "id">) => void }) {
+  const [date, setDate] = useState<string>(new Date().toISOString().slice(0,10));
+  const [amount, setAmount] = useState<number>(0);
+  const [category, setCategory] = useState<CostItem["category"]>("Service");
+  const [note, setNote] = useState<string>("");
+
+  return (
+    <form className="grid grid-cols-1 md:grid-cols-5 gap-2 mt-2" onSubmit={e=>{e.preventDefault(); onAdd({ date, amount, category, note }); setAmount(0); setNote("");}}>
+      <input type="date" className="border rounded-lg p-2" value={date} onChange={e=>setDate(e.target.value)} />
+      <select className="border rounded-lg p-2" value={category} onChange={e=>setCategory(e.target.value as any)}>
+        {(["Service","Parts","Tyres","Fuel","Entry Fee","Travel","Other"] as const).map(c => <option key={c} value={c}>{c}</option>)}
+      </select>
+      <input type="number" min={0} className="border rounded-lg p-2" placeholder="Beløb (DKK)" value={amount} onChange={e=>setAmount(Number(e.target.value))} />
+      <input type="text" className="border rounded-lg p-2" placeholder="Note (valgfri)" value={note} onChange={e=>setNote(e.target.value)} />
+      <button className="px-3 py-2 rounded-xl bg-gray-900 text-white">Tilføj</button>
+    </form>
+  );
+}
+
+function ServiceReminders({ karts }: { karts: Kart[] }) {
+  const items = karts.map(k => ({
+    name: k.name,
+    dueIn: k.serviceIntervalHours - k.hoursSinceService,
+  })).sort((a,b)=>a.dueIn - b.dueIn);
+
+  return (
+    <div className="bg-white rounded-2xl shadow p-4">
+      <h2 className="text-lg font-semibold mb-2">Service – countdown (timer)</h2>
+      <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        {items.map(it => {
+          const warn = it.dueIn <= 0 ? "bg-red-50 text-red-700 border-red-300" : it.dueIn <= 2 ? "bg-amber-50 text-amber-700 border-amber-300" : "bg-emerald-50 text-emerald-700 border-emerald-300";
+          return (
+            <div key={it.name} className={classNames("rounded-xl border p-3", warn)}>
+              <div className="text-sm">{it.name}</div>
+              <div className="text-2xl font-bold">{Math.max(0, it.dueIn).toFixed(1)} h</div>
+              <div className="text-xs opacity-70">til service</div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function RaceCalendar({ events }: { events: RaceEvent[] }) {
+  const months = useMemo(()=>{
+    const map: Record<string, RaceEvent[]> = {};
+    for (const e of events) {
+      const m = new Date(e.start + "T00:00:00");
+      const key = `${m.getFullYear()}-${String(m.getMonth()+1).padStart(2,'0')}`;
+      (map[key] ||= []).push(e);
+    }
+    for (const k of Object.keys(map)) map[k].sort((a,b)=>a.start.localeCompare(b.start));
+    return Object.entries(map).sort((a,b)=>a[0].localeCompare(b[0]));
+  },[events]);
+
+  return (
+    <div className="bg-white rounded-2xl shadow p-4">
+      <h2 className="text-lg font-semibold">Løbskalender 2025 (DRMC + JFM)</h2>
+      <div className="mt-3 space-y-4">
+        {months.map(([key, list]) => {
+          const [y,m] = key.split("-");
+          const label = new Date(Number(y), Number(m)-1, 1).toLocaleString(undefined,{ month: "long", year: "numeric" });
+          return (
+            <div key={key}>
+              <div className="text-sm uppercase tracking-wide text-gray-500 mb-2">{label}</div>
+              <div className="grid md:grid-cols-2 gap-3">
+                {list.map(ev => (
+                  <a key={ev.title+ev.start} href={ev.url || "#"} target="_blank" rel="noreferrer" className="border rounded-xl p-3 hover:shadow transition">
+                    <div className="flex items-center justify-between">
+                      <div className="text-xs font-semibold px-2 py-1 rounded-lg bg-gray-100">{ev.series}{ev.round? ` · ${ev.round}`: ""}</div>
+                      <div className="text-xs text-gray-500">{new Date(ev.start).toLocaleDateString()} – {new Date(ev.end).toLocaleDateString()}</div>
+                    </div>
+                    <div className="mt-2 font-medium">{ev.title}</div>
+                    <div className="text-sm text-gray-600">{ev.track} · {ev.location}</div>
+                    <div className="text-xs text-blue-600 mt-1">Åbn eventside ↗</div>
+                  </a>
+                ))}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function SpeedhivePane() {
+  // Minimal UI to show how you could fetch by Event ID or Practice location
+  const [eventId, setEventId] = useState<string>("");
+  const [chipNo, setChipNo] = useState<string>("");
+  const [log, setLog] = useState<string>("Indtast Speedhive Event ID (fra URL) eller chip/driver info, og tryk Hent.");
+
+  async function fetchEventResults() {
+    try {
+      if (!eventId) { setLog("Udfyld Event ID (f.eks. tallet i https://speedhive.mylaps.com/Events/1879253)"); return; }
+      setLog("Henter... (se proxy-note i koden)");
+      // Many Speedhive endpoints require CORS-safe proxy + auth in some cases.
+      // Example (unofficial): GET https://eventresult-api.speedhive.com/api/EventResults/Events/{eventId}
+      // Example (practice swagger): https://practice-api.speedhive.com/swagger/ui/index
+      // This demo calls a proxy path you host yourself (see Node snippet below):
+      const resp = await fetch(`/api/speedhive/events/${eventId}`);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      setLog(JSON.stringify(data, null, 2));
+    } catch (e:any) {
+      setLog("Fejl: " + e.message + " — Husk at sætte proxy op, se koden nederst.");
+    }
+  }
+
+  async function fetchByChip() {
+    try {
+      if (!chipNo) { setLog("Udfyld transponder-nummer (chip)"); return; }
+      setLog("Henter chip-info...");
+      // Example (Users & Products swagger shows chip lookups behind OAuth):
+      const resp = await fetch(`/api/speedhive/chip/${encodeURIComponent(chipNo)}`);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      setLog(JSON.stringify(data, null, 2));
+    } catch (e:any) {
+      setLog("Fejl: " + e.message + " — Denne del kræver sandsynligvis login/token.");
+    }
+  }
+
+  return (
+    <section className="bg-white rounded-2xl shadow p-4 space-y-4">
+      <h2 className="text-lg font-semibold">Speedhive – tider & resultater</h2>
+      <p className="text-sm text-gray-600">Officielle, stabile API'er er begrænsede. Denne side viser en sikker måde at koble på via en lille proxy, så du kan hente event-resultater og evt. practice-data. Du kan også blot linke direkte til Live Timing for hver weekend.</p>
+
+      <div className="grid md:grid-cols-2 gap-3">
+        <div className="border rounded-xl p-3">
+          <div className="text-sm font-medium mb-1">Hent efter Event ID</div>
+          <input className="border rounded-lg p-2 w-full" placeholder="f.eks. 1879253" value={eventId} onChange={e=>setEventId(e.target.value)} />
+          <button onClick={fetchEventResults} className="mt-2 px-3 py-2 rounded-xl bg-blue-600 text-white">Hent resultater</button>
+        </div>
+        <div className="border rounded-xl p-3">
+          <div className="text-sm font-medium mb-1">Hent efter transponder (chip)</div>
+          <input className="border rounded-lg p-2 w-full" placeholder="f.eks. X2 1234567" value={chipNo} onChange={e=>setChipNo(e.target.value)} />
+          <button onClick={fetchByChip} className="mt-2 px-3 py-2 rounded-xl bg-blue-600 text-white">Slå op</button>
+        </div>
+      </div>
+
+      <pre className="bg-gray-900 text-gray-100 p-3 rounded-xl text-xs overflow-x-auto whitespace-pre-wrap">{log}</pre>
+
+      <details className="mt-2">
+        <summary className="cursor-pointer text-sm font-medium">Hvordan får jeg Live Timing ind?</summary>
+        <div className="text-sm text-gray-700 mt-2 space-y-2">
+          <p>Hvis arrangøren har Live Timing i Speedhive, kan du linke direkte til:</p>
+          <ul className="list-disc ml-5">
+            <li>Live Leaderboard: <code>https://speedhive.mylaps.com/LiveTiming/&lt;ID&gt;/LiveLeaderboard</code></li>
+            <li>Live Stats: <code>https://speedhive.mylaps.com/LiveTiming/&lt;ID&gt;/LiveStats</code></li>
+            <li>Live Map: <code>https://speedhive.mylaps.com/LiveTiming/&lt;ID&gt;/LiveTrack</code></li>
+          </ul>
+          <p>Erstat &lt;ID&gt; med eventets live-ID (spørg tidtager/arrangør). Nogle feeds kræver aftale/abonnement hos MYLAPS.</p>
+        </div>
+      </details>
+
+      <details>
+        <summary className="cursor-pointer text-sm font-medium">Node-proxy (undgår CORS, håndterer tokens)</summary>
+        <pre className="bg-gray-100 text-gray-800 p-3 rounded-xl text-xs overflow-x-auto whitespace-pre">{`
+// server.js (Express)
+import express from 'express'
+import fetch from 'node-fetch'
+const app = express()
+
+// Unofficial example: event results
+app.get('/api/speedhive/events/:id', async (req, res) => {
+  const { id } = req.params
+  const url = 
+    
+    `https://eventresult-api.speedhive.com/api/EventResults/Events/${id}`
+  const r = await fetch(url)
+  res.status(r.status).set('content-type', 'application/json')
+  res.send(await r.text())
+})
+
+// Example: practice swagger endpoints (public)
+app.get('/api/speedhive/practice/:path(*)', async (req, res) => {
+  const url = `https://practice-api.speedhive.com/${req.params.path}`
+  const r = await fetch(url)
+  res.status(r.status).set('content-type', r.headers.get('content-type')||'application/json')
+  res.send(await r.text())
+})
+
+// Users/products endpoints often require OAuth2 (client credentials)
+app.get('/api/speedhive/chip/:chip', async (req, res) => {
+  res.status(501).json({ error: 'Requires OAuth token with MYLAPS; contact Speedhive' })
+})
+
+app.listen(3000)
+        `}</pre>
+      </details>
+    </section>
+  );
+}
